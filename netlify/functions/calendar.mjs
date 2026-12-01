@@ -33,16 +33,20 @@ async function settings() {
     wixKey: WIX_API_KEY, siteId: WIX_SITE_ID, templeSiteId: STILLEPUNKT_WIX_SITE_ID,
     adminEmail: emailKey(CALENDAR_ADMIN_EMAIL),
   };
-  const res = await databaseRequest(config, 'select=email,name,role&order=name', undefined, 'GET', 'calendar_members');
+  // tenant_id comes with the tenant migration. Until it has run, read members without it.
+  let res = await databaseRequest(config, 'select=email,name,role,tenant_id&order=name', undefined, 'GET', 'calendar_members');
+  if (res.status === 400) res = await databaseRequest(config, 'select=email,name,role&order=name', undefined, 'GET', 'calendar_members');
   if (!res.ok) throw new Error('Calendar membership unavailable');
   const members = await res.json();
   const users = new Map(members.map(row => [row.email, row.role]));
+  const tenantOf = new Map(members.filter(row => row.tenant_id).map(row => [row.email, row.tenant_id]));
   users.set(config.adminEmail, 'admin');
-  return { ...config, members, users };
+  return { ...config, members, users, tenantOf };
 }
 
 function roleFor(config, email) {
   const role = config.users.get(emailKey(email));
+  if (role === 'tenant') return config.tenantOf.has(emailKey(email)) ? role : null;
   return ['admin', 'therapist', 'rental-manager'].includes(role) ? role : null;
 }
 
@@ -193,7 +197,7 @@ async function signedInUser(config, request) {
   if (!res.ok) return null;
   const email = emailKey((await res.json()).email);
   const role = roleFor(config, email);
-  return role ? { email, role } : null;
+  return role ? { email, role, tenantId: role === 'tenant' ? config.tenantOf.get(email) : null } : null;
 }
 
 function databaseRequest(config, query, row, method = row ? 'POST' : 'GET', collection = 'room_assignments') {
@@ -318,10 +322,12 @@ async function readTenants(config) {
 
 async function manageRental(config, request, input) {
   const user = await signedInUser(config, request);
-  if (!canManageRentals(user?.role)) return respond(403, { error: 'Du har ikke tilgang til romleie.' });
+  const tenant = user?.role === 'tenant';
+  if (!canManageRentals(user?.role) && !tenant) return respond(403, { error: 'Du har ikke tilgang til romleie.' });
   if (!config.databaseKey) return respond(503, { error: 'Lagring av rom er ikke konfigurert.' });
 
   if (input.action === 'add-tenant') {
+    if (tenant) return respond(403, { error: 'Du har ikke tilgang til å legge til leietakere.' });
     const name = typeof input.name === 'string' ? input.name.trim().replace(/\s+/g, ' ') : '';
     if (!name || name.length > 60) return respond(400, { error: 'Skriv et navn på inntil 60 tegn.' });
     const res = await databaseRequest(config, '', { name }, 'POST', 'room_tenants');
@@ -330,10 +336,17 @@ async function manageRental(config, request, input) {
     return respond(200, {});
   }
 
-  const { id, tenantId, week: monday, room, date, from, to } = input;
+  const { id, week: monday, room, date, from, to } = input;
+  // A tenant always books as themself, whatever the request says.
+  const tenantId = tenant ? user.tenantId : input.tenantId;
   if (typeof id !== 'string' || !uuid.test(id)) return respond(400, { error: 'Ugyldig reservasjon.' });
   const key = 'rental-' + id;
   const query = new URLSearchParams({ wix_event_id: 'eq.' + key, tenant_id: 'not.is.null' });
+  if (tenant) {
+    // Only the tenant's own times that have not started.
+    query.set('tenant_id', 'eq.' + tenantId);
+    query.set('starts_at', 'gt.' + osloNow());
+  }
   if (input.action === 'release-rental') {
     const res = await databaseRequest(config, query, undefined, 'DELETE');
     if (!res.ok) throw new Error('Rental release failed');
@@ -371,7 +384,9 @@ async function manageRental(config, request, input) {
     : await databaseRequest(config, '', { wix_event_id: key, ...row });
   if (res.status === 409) return respond(409, { error: 'Rommet eller leietakeren er allerede reservert i perioden.' });
   if (!res.ok) throw new Error('Rental save failed');
-  if (updating && (await res.json()).length !== 1) return respond(409, { error: 'Reservasjonen finnes ikke lenger.' });
+  if (updating && (await res.json()).length !== 1) {
+    return respond(409, { error: tenant ? 'Tiden finnes ikke lenger, eller den har allerede startet.' : 'Reservasjonen finnes ikke lenger.' });
+  }
   return respond(200, {});
 }
 
@@ -589,10 +604,18 @@ async function manageMember(config, request, input) {
     return respond(200, {});
   }
   const name = typeof input.name === 'string' ? input.name.trim().replace(/\s+/g, ' ') : '';
-  if (!name || name.length > 60 || !['therapist', 'rental-manager'].includes(input.role)) {
+  if (!name || name.length > 60 || !['therapist', 'rental-manager', 'tenant'].includes(input.role)) {
     return respond(400, { error: 'Fyll inn navn og rolle.' });
   }
-  const res = await databaseRequest(config, '', { email, name, role: input.role }, 'POST', 'calendar_members');
+  const row = { email, name, role: input.role };
+  if (input.role === 'tenant') {
+    const tenants = await readTenants(config);
+    if (typeof input.tenantId !== 'string' || !tenants.some(t => t.id === input.tenantId)) {
+      return respond(400, { error: 'Velg hvilken leietaker brukeren hører til.' });
+    }
+    row.tenant_id = input.tenantId;
+  }
+  const res = await databaseRequest(config, '', row, 'POST', 'calendar_members');
   if (res.status === 409) return respond(409, { error: 'Adressen er allerede godkjent.' });
   if (!res.ok) throw new Error('Member creation failed');
   return respond(200, {});
@@ -652,12 +675,17 @@ export default async function handler(request) {
     });
     for (const room of rooms || []) {
       if (room.wix_event_id.startsWith('pending-')) hours.push({ name: 'Avventer Wix', start: room.starts_at, end: room.ends_at, room: room.room });
-      if (room.tenant_id) hours.push({
-        name: room.room_tenants?.name ?? 'Romleie', start: room.starts_at, end: room.ends_at, room: room.room,
-        rental: canManageRentals(role) ? { id: room.wix_event_id.slice('rental-'.length), tenantId: room.tenant_id } : undefined,
-      });
+      if (room.tenant_id) {
+        const own = role === 'tenant' && room.tenant_id === viewer.tenantId;
+        hours.push({
+          name: room.room_tenants?.name ?? 'Romleie', start: room.starts_at, end: room.ends_at, room: room.room, own,
+          rental: canManageRentals(role) || own ? { id: room.wix_event_id.slice('rental-'.length), tenantId: room.tenant_id } : undefined,
+        });
+      }
     }
-    const tenants = rooms && canManageRentals(role) ? await readTenants(config).catch(() => null) : null;
+    // A tenant gets only their own tenant, so the app knows who they book as.
+    const tenants = !rooms ? null : canManageRentals(role) ? await readTenants(config).catch(() => null)
+      : role === 'tenant' ? await readTenants(config).then(all => all.filter(t => t.id === viewer.tenantId)).catch(() => null) : null;
     const unassignedBlocks = week.issues.filter(issue => issue.type === 'unknown').map(({ start, end }) => ({ start, end }));
     return respond(200, { role, hours, temple, tenants, unassignedBlocks, ...(role === 'admin' ? { members: config.members } : {}), roomsEnabled: Boolean(rooms), reservationEnabled: Boolean(rooms) && process.env.ENABLE_WIX_WRITES !== 'false' && ['admin', 'therapist'].includes(role), issues: role === 'admin' ? week.issues : [] });
   } catch (error) {

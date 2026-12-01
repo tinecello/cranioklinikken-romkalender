@@ -125,7 +125,7 @@ dialog::backdrop{background:#1027254d}
 .warn{margin:0;font-size:13px;color:#6B4A2E;background:#FBF1E6;border-radius:8px;padding:10px 12px}
 .check{display:flex;gap:10px;align-items:flex-start;font-size:14px}
 .check input{width:20px;min-height:20px;height:20px;margin:1px 0 0;flex:none}
-.btns .btn{justify-content:center}.pair{display:flex;gap:10px}.pair>*{flex:1}
+.btns .btn{justify-content:center}body.tenant #newRental{display:inline-flex}.pair{display:flex;gap:10px}.pair>*{flex:1}
 .btns{display:flex;gap:10px;flex-wrap:wrap}.btns .btn{flex:1}
 .msg{min-height:1.3em;margin:0;font-size:14px;color:var(--danger)}
 .choice{display:flex;flex-direction:column;gap:10px}
@@ -175,7 +175,8 @@ dialog.confirm{border:1px solid var(--line);border-radius:14px;padding:22px;max-
 <section class="card" id="memberAdmin" hidden><h2>Brukere</h2><p class="empty">Å gi tilgang sender ingen e-post. Personen logger inn med sin adresse.</p>
 <form id="memberForm"><label class="field" for="memberName">Navn<input id="memberName" maxlength="60" required></label>
 <label class="field" for="memberEmail">E-postadresse<input id="memberEmail" type="email" maxlength="254" required></label>
-<label class="field" for="memberRole">Rolle<select id="memberRole"><option value="therapist">Terapeut</option><option value="rental-manager">Romansvarlig</option></select></label>
+<label class="field" for="memberRole">Rolle<select id="memberRole"><option value="therapist">Terapeut</option><option value="rental-manager">Romansvarlig</option><option value="tenant">Leietaker</option></select></label>
+<label class="field" for="memberTenant" id="memberTenantField" hidden>Leietaker<select id="memberTenant"></select></label>
 <button class="btn primary">Gi tilgang</button></form>
 <p class="msg" id="memberStatus" role="status"></p><ul class="list" id="members"></ul></section>
 <section class="card" id="issueAdmin" hidden><h2>Arbeidstid i Wix til gjennomgang</h2><p class="empty">Avvik i Wix endres ikke av romkalenderen.</p><ul class="list" id="issueList"></ul></section>
@@ -271,6 +272,8 @@ function entries(){
  return [...data.hours,...unknown];
 }
 const canBook=()=>data.reservationEnabled||Array.isArray(data.tenants);
+const isTenant=()=>data.role==='tenant';
+const managesRentals=()=>['admin','rental-manager'].includes(data.role);
 const canAssign=()=>data.roomsEnabled&&data.role==='admin';
 const range=()=>[8,22];
 function lanes(day,H,[h0,h1],mobile){
@@ -341,9 +344,10 @@ function renderSide(){
    own.length?own.map(h=>el('button',{type:'button',class:'row',onclick:()=>openItem({...h,s:h.start.slice(11,16),e:h.end.slice(11,16)})},el('span',{},label(h)),el('span',{},span(h.start.slice(11,16),h.end.slice(11,16))+(h.room?' · '+roomLabels[h.room]:'')))):el('p',{class:'empty'},'Ingen registrerte tider denne uken.')));
  }
  if(Array.isArray(data.tenants)){
+  const mine=isTenant();
   const rent=data.hours.filter(h=>h.rental).sort((a,b)=>a.start.localeCompare(b.start));
-  side.append(el('section',{},el('h3',{},'Romleie denne uken'),
-   rent.length?rent.map(h=>el('button',{type:'button',class:'row',onclick:()=>openItem({...h,s:h.start.slice(11,16),e:h.end.slice(11,16)})},el('span',{},label(h)+' '+h.name),el('span',{},span(h.start.slice(11,16),h.end.slice(11,16))))):el('p',{class:'empty'},'Ingen romleie denne uken.')));
+  side.append(el('section',{},el('h3',{},mine?'Dine romtider denne uken':'Romleie denne uken'),
+   rent.length?rent.map(h=>el('button',{type:'button',class:'row',onclick:()=>openItem({...h,s:h.start.slice(11,16),e:h.end.slice(11,16)})},el('span',{},label(h)+(mine?'':' '+h.name)),el('span',{},span(h.start.slice(11,16),h.end.slice(11,16))+(mine?' · '+roomLabels[h.room]:'')))):el('p',{class:'empty'},mine?'Ingen romtider denne uken.':'Ingen romleie denne uken.')));
  }
  const temple=days.flatMap(day=>templeDay(day).map(t=>({...t,day})));
  side.append(el('section',{},el('h3',{},'Templet'),
@@ -357,7 +361,10 @@ function render(){
  $('roomNote').hidden=data.roomsEnabled;
  $('newHours').hidden=!data.reservationEnabled;
  $('hint').hidden=!(data.roomsEnabled&&canBook());
- $('newRental').hidden=!(Array.isArray(data.tenants)&&data.roomsEnabled);
+ $('newRental').hidden=!(Array.isArray(data.tenants)&&data.tenants.length&&data.roomsEnabled);
+ $('newRental').textContent=isTenant()?'+ Ny romtid':'+ Romleie';
+ $('newRental').classList.toggle('primary',isTenant());
+ document.body.classList.toggle('tenant',isTenant());
  const rg=range();
  renderDesk(rg);renderMob(rg);renderSide();renderAdmin();
 }
@@ -416,15 +423,20 @@ function openRental(item,room,day,a,b){
  if(!tenants.length){sheet('Romleie',null,el('p',{class:'empty'},'Legg til en leietaker under Administrer først.'));return;}
  const sel=el('select',{required:true},...tenants.map(t=>el('option',{value:t.id},t.name)));
  if(item)sel.value=item.rental.tenantId;
+ const mine=isTenant();
  const tf=timeFields(item?item.start.slice(0,10):day,item?item.start.slice(11,16):a,item?item.end.slice(11,16):b,item?item.room:room);
  const msg=el('p',{class:'msg',role:'status'});
- const release=item?el('button',{type:'button',class:'btn danger',onclick:async()=>{if(await confirmBox('Frigi denne romleien?'))submit(form,msg,{action:'release-rental',id:item.rental.id},'Romleien er frigitt.');}},'Frigi'):null;
- const form=el('form',{class:'choice'},field('Leietaker',sel),...tf.els,msg,el('div',{class:'btns'},el('button',{class:'btn primary'},item?'Lagre endring':'Reserver romleie'),release));
+ if(mine&&item&&item.start<=nowLocal()){sheet(item.name,null,el('p',{class:'empty'},'Tiden har startet og kan ikke endres her. Kontakt klinikken ved behov.'));return;}
+ const word=mine?'romtiden':'romleien';
+ const release=item?el('button',{type:'button',class:'btn danger',onclick:async()=>{if(await confirmBox('Frigi '+word+'?'))submit(form,msg,{action:'release-rental',id:item.rental.id},cap(word)+' er frigitt.');}},'Frigi'):null;
+ const form=el('form',{class:'choice'},mine?null:field('Leietaker',sel),...tf.els,
+  mine?el('p',{class:'empty'},'Tiden lagres bare i romkalenderen. Den legges ikke inn i Wix.'):null,
+  msg,el('div',{class:'btns'},el('button',{class:'btn primary'},item?'Lagre endring':mine?'Reserver rom':'Reserver romleie'),release));
  form.onsubmit=e=>{
   e.preventDefault();
-  submit(form,msg,{action:item?'update-rental':'reserve-rental',id:item?item.rental.id:crypto.randomUUID(),week,tenantId:sel.value,room:tf.r.value,date:tf.d.value,from:tf.f.value,to:tf.t.value},item?'Romleien er endret.':'Romleien er reservert.');
+  submit(form,msg,{action:item?'update-rental':'reserve-rental',id:item?item.rental.id:crypto.randomUUID(),week,tenantId:sel.value,room:tf.r.value,date:tf.d.value,from:tf.f.value,to:tf.t.value},cap(word)+(item?' er endret.':' er reservert.'));
  };
- sheet(item?'Endre romleie':'Ny romleie',item?item.name:null,form);
+ sheet(item?(mine?'Endre romtid':'Endre romleie'):(mine?'Ny romtid':'Ny romleie'),item&&!mine?item.name:null,form);
 }
 function openOwnSlot(slot,extra){
  const tf=timeFields(slot.start.slice(0,10),slot.start.slice(11,16),slot.end.slice(11,16),slot.room);
@@ -480,16 +492,20 @@ $('newRental').onclick=()=>openRental(null,'mandibula',week<=today&&today<=shift
 
 /* ---------- admin ---------- */
 function renderAdmin(){
- const hasAdmin=Array.isArray(data.members)||Array.isArray(data.tenants);
+ const hasAdmin=Array.isArray(data.members)||(managesRentals()&&Array.isArray(data.tenants));
  $('tabAdmin').hidden=!hasAdmin;
  if(!hasAdmin&&view==='admin')setView('calendar');
- $('tenantAdmin').hidden=!Array.isArray(data.tenants);
+ $('tenantAdmin').hidden=!(managesRentals()&&Array.isArray(data.tenants));
+ const pick=$('memberTenant'),picked=pick.value;
+ pick.replaceChildren(...(data.tenants??[]).map(t=>el('option',{value:t.id},t.name)));
+ if(picked)pick.value=picked;
+ const tenantName=id=>(data.tenants??[]).find(t=>t.id===id)?.name;
  $('tenantList').replaceChildren(...(data.tenants??[]).map(t=>el('li',{},t.name)));
  $('memberAdmin').hidden=!Array.isArray(data.members);
  $('members').replaceChildren(...(data.members??[]).map(m=>{
   const b=el('button',{type:'button',class:'btn danger'},'Fjern');
   b.onclick=async()=>{if(await confirmBox('Fjerne tilgangen for '+m.name+'?'))memberAction({action:'remove-member',email:m.email},b);};
-  return el('li',{},el('span',{},m.name,el('small',{},m.email+(m.role?' · '+(m.role==='rental-manager'?'Romansvarlig':'Terapeut'):''))),b);
+  return el('li',{},el('span',{},m.name,el('small',{},m.email+(m.role?' · '+(m.role==='tenant'?'Leietaker'+(tenantName(m.tenant_id)?' ('+tenantName(m.tenant_id)+')':''):roleNames[m.role]??''):''))),b);
  }));
  const issues=data.issues??[];
  $('issueAdmin').hidden=!issues.length;
@@ -501,11 +517,12 @@ async function memberAction(input,button){
  try{
   const {status,data:res}=await api(input);
   $('memberStatus').textContent=status===200?'':res.error??'Kunne ikke oppdatere tilgang.';
-  if(status===200){if(input.action==='add-member')$('memberForm').reset();await load();toast('Tilgangen er oppdatert.');}
+  if(status===200){if(input.action==='add-member'){$('memberForm').reset();$('memberRole').onchange();}await load();toast('Tilgangen er oppdatert.');}
  }catch{$('memberStatus').textContent='Kunne ikke oppdatere tilgang.';}
  finally{button.disabled=false;}
 }
-$('memberForm').onsubmit=e=>{e.preventDefault();memberAction({action:'add-member',name:$('memberName').value,email:$('memberEmail').value,role:$('memberRole').value},e.submitter);};
+$('memberRole').onchange=()=>{const t=$('memberRole').value==='tenant';$('memberTenantField').hidden=!t;$('memberTenant').required=t;};
+$('memberForm').onsubmit=e=>{e.preventDefault();memberAction({action:'add-member',name:$('memberName').value,email:$('memberEmail').value,role:$('memberRole').value,tenantId:$('memberTenant').value},e.submitter);};
 $('tenantForm').onsubmit=async e=>{
  e.preventDefault();const b=e.submitter;b.disabled=true;
  try{const {status,data:res}=await api({action:'add-tenant',name:$('tenantName').value});
@@ -522,7 +539,7 @@ function setView(v){
 $('tabCal').onclick=()=>setView('calendar');$('tabAdmin').onclick=()=>setView('admin');
 
 /* ---------- load & login ---------- */
-const roleNames={admin:'Administrator',therapist:'Terapeut','rental-manager':'Romansvarlig'};
+const roleNames={admin:'Administrator',therapist:'Terapeut','rental-manager':'Romansvarlig',tenant:'Leietaker'};
 async function load(){
  const request=++revision;
  try{
