@@ -2,6 +2,7 @@
 <html lang="nb">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cranioklinikken · Romkalender</title>
+<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icons/apple-touch-icon.png"><meta name="theme-color" content="#1F4A47"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Romkalender">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500&family=Inter:wght@400;500;600&display=swap">
 <style>
@@ -152,6 +153,8 @@ dialog.confirm{border:1px solid var(--line);border-radius:14px;padding:22px;max-
 <label class="field" for="email">E-postadresse<input id="email" type="email" autocomplete="email" required></label>
 <button type="submit" class="btn primary" id="loginButton">Send innloggingslenke</button>
 <button type="button" class="btn primary" id="finishLogin" hidden>Fullfør innlogging</button>
+<div id="pasteLogin" hidden><p>Bruker du appen? Lenken i e-posten åpner seg i nettleseren i stedet. Trykk og hold på «Åpne rombooking» i e-posten, velg «Kopier lenke» og lim den inn her:</p>
+<label class="field" for="pastedLink">Lenke fra e-posten<input id="pastedLink" type="url" inputmode="url" autocomplete="off" placeholder="https://…"></label></div>
 </form>
 
 <section id="calendar" hidden>
@@ -559,6 +562,15 @@ async function load(){
 const initialUrl=new URL(window.location.href);
 let loginToken=initialUrl.searchParams.get('token_hash');
 if(loginToken){initialUrl.searchParams.delete('token_hash');history.replaceState(null,'',initialUrl.pathname+initialUrl.search+initialUrl.hash);$('finishLogin').hidden=false;$('loginButton').hidden=true;}
+// In the home-screen app the e-mail link opens in the browser, which has its own login.
+// Let the person paste the link instead, so the app itself gets signed in.
+if(matchMedia('(display-mode: standalone)').matches||navigator.standalone){$('pasteLogin').hidden=false;}
+$('pastedLink').oninput=()=>{
+ let hash=null;
+ try{const u=new URL($('pastedLink').value.trim());hash=u.searchParams.get('token_hash')||new URLSearchParams(u.hash.slice(1)).get('token_hash');}catch{}
+ if(hash){loginToken=hash;$('finishLogin').hidden=false;$('loginButton').hidden=true;}
+};
+if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));
 $('login').onsubmit=async e=>{
  e.preventDefault();$('loginButton').disabled=true;
  try{const {data:res}=await api({action:'request-link',email:$('email').value});$('status').textContent='';toast(res.error??res.message??'');}
