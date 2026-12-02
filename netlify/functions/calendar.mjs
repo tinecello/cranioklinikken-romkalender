@@ -1,3 +1,5 @@
+import { timingSafeEqual } from 'node:crypto';
+
 const staffPath = '/bookings/v1/staff-members/query';
 const templePath = '/events/v3/events/query';
 const hoursPath = '/calendar/v3/events/query';
@@ -621,10 +623,40 @@ async function manageMember(config, request, input) {
   return respond(200, {});
 }
 
+// Read-only "who is in which room today" for the therapist portal (cranioklinikken-portal).
+// The portal's own server function calls this with a shared secret; no browser ever holds it.
+function sameSecret(given, expected) {
+  const a = Buffer.from(given || ''), b = Buffer.from(expected || '');
+  return a.length === b.length && b.length >= 32 && timingSafeEqual(a, b);
+}
+
+async function portalToday(request) {
+  if (!sameSecret(request.headers.get('x-portal-token'), process.env.PORTAL_FEED_TOKEN)) {
+    return respond(401, { error: 'Ugyldig forespørsel.' });
+  }
+  const config = await settings();
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Oslo' }).format(new Date());
+  const day = new Date(today + 'T00:00:00Z');
+  const monday = new Date(day.getTime() - ((day.getUTCDay() + 6) % 7) * 86400000).toISOString().slice(0, 10);
+  const week = await readWeek(config, monday);
+  const rooms = await readRooms(config, monday, week.hours).catch(() => false);
+  const items = roomPeriods(week.hours, rooms || [], week.issues)
+    .filter(period => period.start.slice(0, 10) === today)
+    .map(({ name, room, start, end }) => ({ name, room: room || null, start, end }));
+  for (const row of rooms || []) {
+    if (row.tenant_id && row.starts_at.slice(0, 10) === today) {
+      items.push({ name: 'Romleie', room: row.room, start: row.starts_at, end: row.ends_at });
+    }
+  }
+  items.sort((a, b) => a.start.localeCompare(b.start));
+  return respond(200, { date: today, roomsEnabled: Boolean(rooms), items });
+}
+
 export default async function handler(request) {
   const url = new URL(request.url);
   if (!['GET', 'POST'].includes(request.method)) return respond(405, { error: 'Metoden støttes ikke.' });
   try {
+    if (request.method === 'GET' && url.searchParams.get('view') === 'portal-today') return await portalToday(request);
     if (request.method === 'POST') {
       if (request.headers.get('Origin') !== url.origin) return respond(403, { error: 'Ugyldig forespørsel.' });
       const input = await request.json();
